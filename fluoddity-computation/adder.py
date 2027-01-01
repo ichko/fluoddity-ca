@@ -178,6 +178,9 @@ def main():
     ap.add_argument("--blob_speed", type=float, default=0.2, help="initial outward speed of a blob, units of 0.01 world/step")
     ap.add_argument("--turb", type=float, default=1.0, help="weight of the keep-it-flowing penalty")
     ap.add_argument("--turb_frac", type=float, default=0.5, help="mean speed must stay above this share of the untrained preset's")
+    ap.add_argument("--turb_abs", type=float, default=0.0, help="absolute speed floor, cells/step (0: turb_frac of the untrained preset)")
+    ap.add_argument("--turb_ramp", type=int, default=300, help="its over which the floor rises from 0 to full")
+    ap.add_argument("--arrive", type=float, default=0.3, help="weight of the penalty for too little mass reaching the sum column")
     ap.add_argument("--eval_every", type=int, default=50)
     ap.add_argument("--eval_n", type=int, default=64)
     ap.add_argument("--threads", type=int, default=4)
@@ -205,8 +208,8 @@ def main():
     with torch.no_grad():
         ps = sample_pairs(3, args.bits, rng)
         sp = [model.speed(o[args.t_max])[0] for o in model.run(ps, args.t_max, {args.t_max}, ckpt=False)]
-    base = float(torch.stack(sp).mean()); model.turb_floor = args.turb_frac * base
-    say(f"untrained mean speed {base:.4f} cells/step; floor {model.turb_floor:.4f}")
+    base = float(torch.stack(sp).mean()); floor_full = args.turb_abs if args.turb_abs > 0 else args.turb_frac * base; model.turb_floor = floor_full
+    say(f"untrained mean speed {base:.4f} cells/step; floor {floor_full:.4f}")
 
     params = [{"params": [p for n_, p in model.fca.named_parameters() if p.requires_grad], "lr": args.lr},
               {"params": [model.bv, model.bh], "lr": args.lr_blob}]
@@ -235,20 +238,23 @@ def main():
         pairs = sample_pairs(args.batch, args.bits, rng)
         opt.zero_grad()
         outs = model.run(pairs, T, keep, ckpt=True)
-        loss = 0.0; pen = 0.0
+        model.turb_floor = floor_full * min(1.0, it / max(args.turb_ramp, 1))
+        loss = 0.0; pen = 0.0; arr = 0.0
+        need = 0.5 * (args.bits + 1) * args.density * model.lay.blob_cells
         for (A, B), o in zip(pairs, outs):
             y = target_bits(A, B, args.bits)
             for t in keep:
                 loss = loss + bit_loss(model.readout(o[t]), y, args.margin) / (len(keep) * len(pairs))
             u = model.speed(o[T])[0]
+            arr = arr + F.relu(1 - torch.einsum('bsx,x->', model.out_mask, o[T][0]) / need) ** 2 / len(pairs)
             pen = pen + F.relu(model.turb_floor - u) ** 2 / len(pairs) / max(model.turb_floor, 1e-6) ** 2
-        total = loss + args.turb * pen
+        total = loss + args.turb * pen + args.arrive * arr
         if not torch.isfinite(total): say(f"it {it}: non-finite loss, skipping"); opt.zero_grad(); continue
         total.backward()
         gn = torch.nn.utils.clip_grad_norm_([p for g in opt.param_groups for p in g["params"]], args.clip)
         opt.step()
         lv = float(loss.detach()); run_loss = lv if run_loss is None else 0.95 * run_loss + 0.05 * lv
-        if it % 10 == 0: say(f"it {it:5d} T {T:3d} loss {lv:.4f} run {run_loss:.4f} pen {float(pen):.4f} gn {float(gn):.2f} {time.time() - t_start:.0f}s")
+        if it % 10 == 0: say(f"it {it:5d} T {T:3d} loss {lv:.4f} run {run_loss:.4f} pen {float(pen):.4f} arr {float(arr):.3f} gn {float(gn):.2f} {time.time() - t_start:.0f}s")
         if (it + 1) % args.eval_every == 0 or it + 1 == args.iters:
             bacc, pacc, spd = evaluate(args.eval_n, args.t_max)
             say(f"EVAL it {it + 1}: bits {bacc:.4f} pairs {pacc:.4f} speed {spd:.4f} (floor {model.turb_floor:.4f})")
