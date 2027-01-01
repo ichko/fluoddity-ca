@@ -634,7 +634,7 @@ def save_params(model, path, extra):
 
 
 # ---------------------------------------------------------------- main
-def main():
+def make_parser():
     ap = argparse.ArgumentParser()
     ap.add_argument("--tag", default="faithful")
     ap.add_argument("--grid", type=int, default=256)
@@ -738,6 +738,11 @@ def main():
     ap.add_argument("--es_sigma", type=float, default=0.03, help="ES perturbation, relative to each tensor's scale")
     ap.add_argument("--es_lr", type=float, default=0.02, help="ES Adam step, in the same relative units")
     ap.add_argument("--es_seed", type=int, default=1, help="ES also perturbs the seed velocity (and seed hidden)")
+    return ap
+
+
+def main():
+    ap = make_parser()
     a = ap.parse_args()
     global DIST_U, MIX_P
     DIST_U = tuple(float(x) for x in a.dist_u.split(",")); MIX_P = a.mix_p
