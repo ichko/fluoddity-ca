@@ -133,9 +133,16 @@ class Adder(nn.Module):
         return mean, torch.sqrt((w * (sp - mean) ** 2).sum())
 
 
-def target_bits(A, B, bits):
-    s = A + B
-    return torch.tensor([1.0 if (s >> i) & 1 else -1.0 for i in range(bits + 1)])
+TASKS = ("copy", "xor", "add")
+
+
+def target_bits(A, B, bits, task="add"):
+    """(y, mask) over the bits+1 output slots. copy: the sum column shows A; xor: A xor B (no carry); add: A + B."""
+    v = {"copy": A, "xor": A ^ B, "add": A + B}[task]
+    n = bits + 1 if task == "add" else bits
+    y = torch.tensor([1.0 if (v >> i) & 1 else -1.0 for i in range(bits + 1)])
+    m = torch.tensor([1.0 if i < n else 0.0 for i in range(bits + 1)])
+    return y, m
 
 
 def sample_pairs(k, bits, rng):
@@ -152,8 +159,8 @@ def sample_pairs(k, bits, rng):
     return out
 
 
-def bit_loss(r, y, s):
-    return F.softplus(-s * y * r).mean()
+def bit_loss(r, y, m, s):
+    return (F.softplus(-s * y * r) * m).sum() / m.sum()
 
 
 def main():
@@ -181,6 +188,8 @@ def main():
     ap.add_argument("--turb_abs", type=float, default=0.0, help="absolute speed floor, cells/step (0: turb_frac of the untrained preset)")
     ap.add_argument("--turb_ramp", type=int, default=300, help="its over which the floor rises from 0 to full")
     ap.add_argument("--arrive", type=float, default=0.3, help="weight of the penalty for too little mass reaching the sum column")
+    ap.add_argument("--curriculum", default="copy,xor,add", help="tasks in order; the next starts when eval pair accuracy passes --advance")
+    ap.add_argument("--advance", type=float, default=0.95)
     ap.add_argument("--eval_every", type=int, default=50)
     ap.add_argument("--eval_n", type=int, default=64)
     ap.add_argument("--threads", type=int, default=4)
@@ -219,6 +228,8 @@ def main():
         ck = torch.load(args.resume, weights_only=False); model.load_state_dict(ck["state"]); start = ck.get("it", 0)
         say(f"resumed {args.resume} at {start}")
 
+    stages = args.curriculum.split(","); stage = 0
+
     def evaluate(n_pairs, T, exhaustive=False):
         pairs = ([(A, B) for A in range(1 << args.bits) for B in range(1 << args.bits)] if exhaustive
                  else sample_pairs(n_pairs, args.bits, np.random.default_rng(1234)))
@@ -226,9 +237,9 @@ def main():
         with torch.no_grad():
             for (A, B) in pairs:
                 S = model.run([(A, B)], T, {T}, ckpt=False)[0][T]
-                r = model.readout(S); y = target_bits(A, B, args.bits)
-                hit = (torch.sign(r) == y)
-                ok_bits += int(hit.sum()); tot_bits += hit.numel(); ok_pairs += int(hit.all()); spd.append(float(model.speed(S)[0]))
+                r = model.readout(S); y, mk = target_bits(A, B, args.bits, stages[stage])
+                hit = (torch.sign(r) == y) | (mk == 0)
+                ok_bits += int((hit * mk).sum()); tot_bits += int(mk.sum()); ok_pairs += int(hit.all()); spd.append(float(model.speed(S)[0]))
         return ok_bits / tot_bits, ok_pairs / len(pairs), float(np.mean(spd))
 
     best = -1.0; t_start = time.time(); run_loss = None
@@ -240,13 +251,14 @@ def main():
         outs = model.run(pairs, T, keep, ckpt=True)
         model.turb_floor = floor_full * min(1.0, it / max(args.turb_ramp, 1))
         loss = 0.0; pen = 0.0; arr = 0.0
-        need = 0.5 * (args.bits + 1) * args.density * model.lay.blob_cells
+        mk_now = target_bits(0, 0, args.bits, stages[stage])[1]
+        need = 0.5 * float(mk_now.sum()) * args.density * model.lay.blob_cells
         for (A, B), o in zip(pairs, outs):
-            y = target_bits(A, B, args.bits)
+            y, mk = target_bits(A, B, args.bits, stages[stage])
             for t in keep:
-                loss = loss + bit_loss(model.readout(o[t]), y, args.margin) / (len(keep) * len(pairs))
+                loss = loss + bit_loss(model.readout(o[t]), y, mk, args.margin) / (len(keep) * len(pairs))
             u = model.speed(o[T])[0]
-            arr = arr + F.relu(1 - torch.einsum('bsx,x->', model.out_mask, o[T][0]) / need) ** 2 / len(pairs)
+            arr = arr + F.relu(1 - torch.einsum('bsx,x->', model.out_mask * mk_now[:, None, None], o[T][0]) / need) ** 2 / len(pairs)
             pen = pen + F.relu(model.turb_floor - u) ** 2 / len(pairs) / max(model.turb_floor, 1e-6) ** 2
         total = loss + args.turb * pen + args.arrive * arr
         if not torch.isfinite(total): say(f"it {it}: non-finite loss, skipping"); opt.zero_grad(); continue
@@ -257,8 +269,10 @@ def main():
         if it % 10 == 0: say(f"it {it:5d} T {T:3d} loss {lv:.4f} run {run_loss:.4f} pen {float(pen):.4f} arr {float(arr):.3f} gn {float(gn):.2f} {time.time() - t_start:.0f}s")
         if (it + 1) % args.eval_every == 0 or it + 1 == args.iters:
             bacc, pacc, spd = evaluate(args.eval_n, args.t_max)
-            say(f"EVAL it {it + 1}: bits {bacc:.4f} pairs {pacc:.4f} speed {spd:.4f} (floor {model.turb_floor:.4f})")
-            ck = {"state": model.state_dict(), "it": it + 1, "args": vars(args), "bits_acc": bacc, "pair_acc": pacc}
+            say(f"EVAL [{stages[stage]}] it {it + 1}: bits {bacc:.4f} pairs {pacc:.4f} speed {spd:.4f} (floor {model.turb_floor:.4f})")
+            if pacc >= args.advance and stage + 1 < len(stages):
+                stage += 1; best = -1.0; say(f"== stage passed, now {stages[stage]}")
+            ck = {"state": model.state_dict(), "it": it + 1, "stage": stage, "args": vars(args), "bits_acc": bacc, "pair_acc": pacc}
             torch.save(ck, os.path.join(HERE, "runs", f"{args.tag}.pt"))
             if bacc + pacc > best: best = bacc + pacc; torch.save(ck, os.path.join(HERE, "runs", f"{args.tag}_best.pt"))
         if args.hours and time.time() - t_start > args.hours * 3600: say("time limit"); break
