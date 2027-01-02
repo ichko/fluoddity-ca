@@ -190,6 +190,7 @@ def main():
     ap.add_argument("--arrive", type=float, default=0.3, help="weight of the penalty for too little mass reaching the sum column")
     ap.add_argument("--curriculum", default="copy,xor,add", help="tasks in order; the next starts when eval pair accuracy passes --advance")
     ap.add_argument("--advance", type=float, default=0.95)
+    ap.add_argument("--cosine", type=int, default=0, help="1: the learning rates fall to 5% along a cosine over the iterations")
     ap.add_argument("--eval_every", type=int, default=50)
     ap.add_argument("--eval_n", type=int, default=64)
     ap.add_argument("--threads", type=int, default=4)
@@ -228,7 +229,8 @@ def main():
         ck = torch.load(args.resume, weights_only=False); model.load_state_dict(ck["state"]); start = ck.get("it", 0)
         say(f"resumed {args.resume} at {start}")
 
-    stages = args.curriculum.split(","); stage = 0
+    stages = args.curriculum.split(","); stage = min(ck.get("stage", 0), len(stages) - 1) if args.resume else 0
+    lr0 = [g["lr"] for g in opt.param_groups]
 
     def evaluate(n_pairs, T, exhaustive=False):
         pairs = ([(A, B) for A in range(1 << args.bits) for B in range(1 << args.bits)] if exhaustive
@@ -250,6 +252,9 @@ def main():
         opt.zero_grad()
         outs = model.run(pairs, T, keep, ckpt=True)
         model.turb_floor = floor_full * min(1.0, it / max(args.turb_ramp, 1))
+        if args.cosine:
+            k = 0.05 + 0.95 * 0.5 * (1 + math.cos(math.pi * min(1.0, it / args.iters)))
+            for g_, l0 in zip(opt.param_groups, lr0): g_['lr'] = l0 * k
         loss = 0.0; pen = 0.0; arr = 0.0
         mk_now = target_bits(0, 0, args.bits, stages[stage])[1]
         need = 0.5 * float(mk_now.sum()) * args.density * model.lay.blob_cells
